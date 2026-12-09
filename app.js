@@ -1,0 +1,52 @@
+const express=require('express'),crypto=require('crypto'),path=require('path');
+const {createClient}=require('@supabase/supabase-js');
+const PORT=process.env.PORT||3000,USER=process.env.ADMIN_USER||'admin',PASS=process.env.ADMIN_PASSWORD,SECRET=process.env.SECRET;
+const SB_URL=process.env.SUPABASE_URL,SB_KEY=process.env.SUPABASE_SECRET_KEY;
+if(!PASS||!SECRET||!SB_URL||!SB_KEY){console.error('Set ADMIN_PASSWORD, SECRET, SUPABASE_URL and SUPABASE_SECRET_KEY.');process.exit(1)}
+const sb=createClient(SB_URL,SB_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
+const ok=r=>{if(r.error)throw r.error;return r.data};
+const wrap=f=>(q,s)=>f(q,s).catch(e=>{console.error(e);s.status(500).json({error:'Server error'})});
+const pid=n=>String(n).padStart(6,'0');
+const pub=r=>{const {code,num,...x}=r;return {id:pid(num),...x}};
+const h=s=>crypto.createHash('sha256').update(String(s)).digest();
+const eq=(a,b)=>crypto.timingSafeEqual(h(a),h(b));
+const sign=v=>crypto.createHmac('sha256',SECRET).update(v).digest('hex');
+const app=express();app.set('trust proxy',1);app.use(express.json({limit:'200kb'}));
+app.use((q,s,n)=>{s.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'});if(q.path.startsWith('/api')||q.path.startsWith('/r/'))s.set('Cache-Control','no-store');n()});
+const hits={};
+const limit=max=>(q,s,n)=>{const k=q.ip+q.path,now=Date.now(),e=hits[k]&&now-hits[k].t<6e5?hits[k]:(hits[k]={n:0,t:now});
+  if(++e.n>max)return s.status(429).json({error:'Too many attempts. Try again in 10 minutes.'});n()};
+const cookie=q=>Object.fromEntries((q.headers.cookie||'').split(';').map(c=>c.trim().split('=')));
+const auth=(q,s,n)=>{const [exp,sig]=(cookie(q).s||'').split('.');
+  if(exp&&sig&&Number(exp)>Date.now()&&eq(sig,sign(exp)))return n();s.status(401).json({error:'Not logged in'})};
+app.get('/api/health',wrap(async(q,s)=>{ok(await sb.from('reports').select('num',{count:'exact',head:true}));s.json({ok:1})}));
+app.post('/api/login',limit(10),(q,s)=>{const {user,pass}=q.body||{},a=eq(user||'',USER),b=eq(pass||'',PASS);
+  if(!(a&&b))return s.status(401).json({error:'Wrong username or password'});
+  const exp=String(Date.now()+8*36e5);
+  s.cookie('s',exp+'.'+sign(exp),{httpOnly:true,sameSite:'strict',secure:q.secure,maxAge:8*36e5});s.json({ok:1})});
+app.post('/api/logout',(q,s)=>{s.clearCookie('s');s.json({ok:1})});
+app.get('/api/me',auth,(q,s)=>s.json({ok:1}));
+app.get('/api/admin/reports',auth,wrap(async(q,s)=>{
+  const d=ok(await sb.from('reports').select('num,name,time,token,code').order('num',{ascending:false}).limit(500));
+  s.json(d.map(r=>({id:pid(r.num),name:r.name,time:r.time,token:r.token,code:r.code})))}));
+app.post('/api/admin/reports',auth,wrap(async(q,s)=>{const b=q.body||{};
+  if(!b.name||!Array.isArray(b.pages)||!b.pages.length)return s.status(400).json({error:'Name and at least one result required'});
+  const t=v=>String(v||'').slice(0,200);
+  const rec={code:String(crypto.randomInt(0,1e6)).padStart(6,'0'),token:crypto.randomBytes(16).toString('hex'),name:t(b.name),age:t(b.age),loc:t(b.loc),ref:t(b.ref),phone:t(b.phone),cnic:t(b.cnic),addr:t(b.addr),time:t(b.time),pages:b.pages};
+  const r=ok(await sb.from('reports').insert(rec).select('num,code,token').single());
+  s.json({id:pid(r.num),code:r.code,token:r.token})}));
+app.delete('/api/admin/reports/:id',auth,wrap(async(q,s)=>{
+  if(!/^\d{1,9}$/.test(q.params.id))return s.status(400).json({error:'Bad id'});
+  ok(await sb.from('reports').delete().eq('num',parseInt(q.params.id,10)));s.json({ok:1})}));
+app.get('/api/r/:t',limit(60),wrap(async(q,s)=>{
+  if(!/^[a-f0-9]{32}$/.test(q.params.t))return s.status(404).json({error:'Report not found'});
+  const r=ok(await sb.from('reports').select('*').eq('token',q.params.t).maybeSingle());
+  r?s.json(pub(r)):s.status(404).json({error:'Report not found'})}));
+app.post('/api/lookup',limit(10),wrap(async(q,s)=>{const {id,code}=q.body||{},bad=()=>s.status(404).json({error:'Patient number or access code is incorrect'});
+  if(!/^\d{1,9}$/.test(String(id||'').trim()))return bad();
+  const r=ok(await sb.from('reports').select('token,code').eq('num',parseInt(String(id).trim(),10)).maybeSingle());
+  if(!r||!eq(r.code,String(code||'').trim()))return bad();s.json({token:r.token})}));
+const P=f=>(q,s)=>s.sendFile(path.join(__dirname,'public',f));
+app.get('/',P('index.html'));app.get('/r/:t',P('index.html'));app.get('/admin',P('admin.html'));
+app.use(express.static(path.join(__dirname,'public'),{index:false}));
+module.exports=app;
